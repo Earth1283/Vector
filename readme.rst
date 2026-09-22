@@ -109,7 +109,7 @@ Quick start
 
 .. code-block:: bash
 
-   source ./setup.sh          # sets JAVA_HOME to the bundled JDK 21
+   source ./setup.sh          # sets JAVA_HOME to the bundled JDK 21 on codespaces
    ./gradlew :vector-proxy:run
 
 The proxy binds on ``*:25565``. A backend Minecraft server in offline mode
