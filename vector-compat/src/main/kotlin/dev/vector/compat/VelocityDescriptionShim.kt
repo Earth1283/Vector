@@ -25,5 +25,7 @@ class VelocityDescriptionShim(
     override fun getDependencies(): Collection<PluginDependency> =
         manifest.dependencies.map { dep -> PluginDependency(dep.id, null, dep.optional) }
 
+    override fun getProvidedIds(): Collection<String> = manifest.provides.orEmpty()
+
     override fun getSource(): Optional<Path> = Optional.ofNullable(source)
 }

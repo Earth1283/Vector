@@ -29,6 +29,13 @@ class VelocityProxyServerShim(
     private val console = VelocityConsoleCommandSource()
     private val config = VelocityProxyConfigShim()
     private val registrar = VelocityChannelRegistrarShim()
+    private val shuttingDown = java.util.concurrent.atomic.AtomicBoolean(false)
+
+    init {
+        vectorServer.eventBus.register(dev.vector.api.event.ProxyShutdownEvent::class, "vector-compat", dev.vector.api.event.EventPriority.NORMAL) { _ ->
+            shuttingDown.set(true)
+        }
+    }
 
     override fun getEventManager(): EventManager = eventManagerShim
     override fun getCommandManager(): CommandManager = commandManagerShim
@@ -87,8 +94,11 @@ class VelocityProxyServerShim(
     override fun getConsoleCommandSource(): ConsoleCommandSource = console
 
     override fun shutdown() {
+        shuttingDown.set(true)
         schedulerShim.shutdown()
     }
+
+    override fun isShuttingDown(): Boolean = shuttingDown.get()
 
     override fun shutdown(reason: Component) {
         shutdown()

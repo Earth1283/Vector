@@ -1,6 +1,7 @@
 package dev.vector.compat
 
 import com.mojang.brigadier.CommandDispatcher
+import com.mojang.brigadier.suggestion.Suggestions
 import com.mojang.brigadier.tree.CommandNode
 import com.velocitypowered.api.command.BrigadierCommand
 import com.velocitypowered.api.command.Command
@@ -125,6 +126,12 @@ class VelocityCommandManagerShim(private val vectorServer: ProxyServer) : Comman
 
     override fun executeImmediatelyAsync(source: CommandSource, cmd: String): CompletableFuture<Boolean> =
         CompletableFuture.completedFuture(false)
+
+    override fun offerSuggestions(source: CommandSource, cmdLine: String): CompletableFuture<List<String>> =
+        CompletableFuture.completedFuture(emptyList())
+
+    override fun offerBrigadierSuggestions(source: CommandSource, cmdLine: String): CompletableFuture<Suggestions> =
+        CompletableFuture.completedFuture(Suggestions.empty().join())
 
     override fun getAliases(): Collection<String> = emptyList()
 

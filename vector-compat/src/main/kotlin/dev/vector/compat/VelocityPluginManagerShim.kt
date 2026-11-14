@@ -20,8 +20,13 @@ class VelocityPluginManagerShim(
     private val byInstance = IdentityHashMap<Any, PluginContainer>()
     private val nativeWrapped = LinkedHashMap<String, PluginContainer>()
 
+    // IDs a plugin declares through @Plugin(provides = ...). Real IDs win over provided ones,
+    // and the first plugin to provide an ID keeps it, matching Velocity's own manager.
+    private val byProvidedId = HashMap<String, PluginContainer>()
+
     fun registerPlugin(container: VelocityContainerShim) {
         byId[container.getDescription().getId()] = container
+        container.getDescription().getProvidedIds().forEach { byProvidedId.putIfAbsent(it, container) }
         container.getInstance().ifPresent { byInstance[it] = container }
     }
 
@@ -30,7 +35,8 @@ class VelocityPluginManagerShim(
 
     override fun getPlugin(id: String): Optional<PluginContainer> {
         byId[id]?.let { return Optional.of(it) }
-        return Optional.ofNullable(wrapNative(id))
+        wrapNative(id)?.let { return Optional.of(it) }
+        return Optional.ofNullable(byProvidedId[id])
     }
 
     override fun getPlugins(): Collection<PluginContainer> {
@@ -44,7 +50,7 @@ class VelocityPluginManagerShim(
     }
 
     override fun isLoaded(id: String): Boolean =
-        byId.containsKey(id) || nativePlugins().any { it.manifest.id == id }
+        byId.containsKey(id) || nativePlugins().any { it.manifest.id == id } || byProvidedId.containsKey(id)
 
     override fun addToClasspath(plugin: Any, path: Path) {
         val container = fromInstance(plugin).orElse(null) ?: return

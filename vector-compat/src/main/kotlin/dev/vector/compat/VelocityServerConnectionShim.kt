@@ -14,6 +14,9 @@ class VelocityServerConnectionShim(
     override fun getServerInfo() = server.serverInfo
     override fun getPlayer(): Player = player
 
+    // Vector does not track the client's world-load state; a player with a current server is in play.
+    override fun isClientLoaded(): Boolean = true
+
     override fun getPreviousServer(): java.util.Optional<RegisteredServer> = java.util.Optional.empty()
 
     override fun sendPluginMessage(identifier: ChannelIdentifier, data: ByteArray): Boolean = false

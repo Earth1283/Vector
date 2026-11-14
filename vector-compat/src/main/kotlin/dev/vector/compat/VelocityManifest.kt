@@ -11,6 +11,7 @@ data class VelocityManifest(
     val url: String? = null,
     val authors: List<String> = emptyList(),
     val dependencies: List<Dependency> = emptyList(),
+    val provides: List<String>? = null,
     val main: String = "",
 ) {
     data class Dependency(

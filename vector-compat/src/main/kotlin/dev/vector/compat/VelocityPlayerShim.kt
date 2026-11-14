@@ -1,5 +1,6 @@
 package dev.vector.compat
 
+import com.velocitypowered.api.network.HandshakeIntent
 import com.velocitypowered.api.network.ProtocolState
 import com.velocitypowered.api.network.ProtocolVersion
 import com.velocitypowered.api.permission.Tristate
@@ -48,6 +49,11 @@ class VelocityPlayerShim(
     override fun getProtocolVersion(): ProtocolVersion =
         ProtocolVersion.getProtocolVersion(vectorPlayer.protocolVersion)
     override fun getProtocolState(): ProtocolState = ProtocolState.PLAY
+    // Vector keeps the handshake host internally but does not expose it through its API yet.
+    override fun getRawVirtualHost(): Optional<String> = Optional.empty()
+    // Any player the shim wraps came in through a login handshake.
+    override fun getHandshakeIntent(): HandshakeIntent = HandshakeIntent.LOGIN
+    override fun getSessionId(): UUID = sessionIdFor(vectorPlayer)
 
     // - PermissionSubject
     override fun getPermissionValue(permission: String): Tristate = Tristate.UNDEFINED
@@ -130,6 +136,8 @@ class VelocityPlayerShim(
         override fun getSkinParts(): SkinParts = SkinParts(0x7F.toByte())
         override fun getMainHand(): PlayerSettings.MainHand = PlayerSettings.MainHand.RIGHT
         override fun isClientListingAllowed(): Boolean = true
+        override fun isTextFilteringEnabled(): Boolean = false
+        override fun getParticleStatus(): PlayerSettings.ParticleStatus = PlayerSettings.ParticleStatus.ALL
     }
 
     private class VelocityTabList : TabList {
@@ -142,8 +150,9 @@ class VelocityPlayerShim(
         override fun getEntry(uuid: UUID): Optional<TabListEntry> = Optional.ofNullable(entries[uuid])
         override fun getEntries(): MutableCollection<TabListEntry> = entries.values
         override fun clearAll() { entries.clear() }
-        override fun buildEntry(profile: GameProfile, displayName: Component?, latency: Int, gameMode: Int, chatSession: ChatSession?, listed: Boolean): TabListEntry {
-            return VelocityTabListEntry(this, profile, displayName, latency, gameMode, chatSession, listed)
+        @Deprecated("Internal usage. Use TabListEntry.Builder instead.")
+        override fun buildEntry(profile: GameProfile, displayName: Component?, latency: Int, gameMode: Int, chatSession: ChatSession?, listed: Boolean, listOrder: Int, showHat: Boolean): TabListEntry {
+            return VelocityTabListEntry(this, profile, displayName, latency, gameMode, chatSession, listed, listOrder, showHat)
         }
     }
 
@@ -154,7 +163,9 @@ class VelocityPlayerShim(
         private var latency: Int,
         private var gameMode: Int,
         private val chatSession: ChatSession?,
-        private var listed: Boolean
+        private var listed: Boolean,
+        private var listOrder: Int,
+        private var showHat: Boolean,
     ) : TabListEntry {
         override fun getTabList(): TabList = list
         override fun getProfile(): GameProfile = profile
@@ -167,6 +178,10 @@ class VelocityPlayerShim(
         override fun getChatSession(): ChatSession? = chatSession
         override fun isListed(): Boolean = listed
         override fun setListed(listed: Boolean): TabListEntry { this.listed = listed; return this }
+        override fun getListOrder(): Int = listOrder
+        override fun setListOrder(order: Int): TabListEntry { this.listOrder = order; return this }
+        override fun isShowHat(): Boolean = showHat
+        override fun setShowHat(showHat: Boolean): TabListEntry { this.showHat = showHat; return this }
         override fun getIdentifiedKey(): com.velocitypowered.api.proxy.crypto.IdentifiedKey? = null
     }
 
@@ -198,5 +213,14 @@ class VelocityPlayerShim(
         override fun getStatus(): ConnectionRequestBuilder.Status = status
         override fun getReasonComponent(): Optional<Component> = Optional.empty()
         override fun getAttemptedConnection(): RegisteredServer = server
+    }
+
+    private companion object {
+        // Shims are created per lookup, so the session id is keyed on Vector's own player object
+        // to stay stable for the whole connection.
+        private val sessionIds = java.util.Collections.synchronizedMap(java.util.WeakHashMap<dev.vector.api.VectorPlayer, UUID>())
+
+        fun sessionIdFor(player: dev.vector.api.VectorPlayer): UUID =
+            sessionIds.computeIfAbsent(player) { UUID.randomUUID() }
     }
 }

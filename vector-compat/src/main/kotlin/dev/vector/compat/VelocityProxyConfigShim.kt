@@ -24,4 +24,11 @@ class VelocityProxyConfigShim : ProxyConfig {
     override fun isAnnounceForge(): Boolean = false
     override fun getConnectTimeout(): Int = 5000
     override fun getReadTimeout(): Int = 30000
+
+    // Vector does not rate-limit commands or tab completion, so report the limits as disabled.
+    override fun getCommandRatelimit(): Int = 0
+    override fun isForwardCommandsIfRateLimited(): Boolean = true
+    override fun getKickAfterRateLimitedCommands(): Int = 0
+    override fun getTabCompleteRatelimit(): Int = 0
+    override fun getKickAfterRateLimitedTabCompletes(): Int = 0
 }

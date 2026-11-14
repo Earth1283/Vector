@@ -8,7 +8,7 @@ kotlin {
 
 dependencies {
     api(project(":vector-api"))
-    api("com.velocitypowered:velocity-api:3.3.0-SNAPSHOT")
+    api("com.velocitypowered:velocity-api:4.3.1")
     compileOnly("io.netty:netty-all:4.1.111.Final")
     implementation("net.kyori:option:1.1.0")
     implementation("com.google.code.gson:gson:2.10.1")

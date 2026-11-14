@@ -22,7 +22,9 @@ class VelocityEventManagerShim(private val vectorServer: ProxyServer) : EventMan
 
     companion object {
         // Sentinel value meaning "not set — derive from PostOrder instead."
-        private const val PRIORITY_SENTINEL: Short = Short.MIN_VALUE
+        // Velocity changed @Subscribe.priority()'s default from Short.MIN_VALUE to 0 (PaperMC/Velocity#1491),
+        // and since then any non-zero priority overrides PostOrder.
+        private const val PRIORITY_SENTINEL: Short = 0
 
         // Maps PostOrder to a dispatch priority: lower value fires first.
         fun postOrderPriority(order: PostOrder): Short = when (order) {
