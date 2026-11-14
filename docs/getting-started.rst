@@ -15,11 +15,12 @@ Prerequisites
      - Version
      - Notes
    * - Java
-     - 21
-     - Microsoft OpenJDK 21 recommended. The Gradle Kotlin DSL compiler cannot
-       parse Java 25 version strings — pin to 21.
+     - 25
+     - Vector builds and runs on Java 25, which Velocity API 4.x requires.
+       Gradle itself can run on JDK 21; if no JDK 25 is installed, Gradle
+       downloads one for the toolchain.
    * - Gradle
-     - 8.11+
+     - 9.6+
      - Wrapper is bundled; no manual install needed.
    * - Git
      - any
@@ -33,13 +34,13 @@ In the GitHub Codespace the correct JDK lives at
 already pins ``org.gradle.java.home`` to this path so Gradle daemon launches work
 out of the box.
 
-If you are working locally, set ``JAVA_HOME`` to your Java 21 installation:
+If you are working locally, set ``JAVA_HOME`` to your Java 25 installation:
 
 .. code-block:: bash
 
-   export JAVA_HOME=/path/to/jdk-21
+   export JAVA_HOME=/path/to/jdk-25
    export PATH=$JAVA_HOME/bin:$PATH
-   java -version   # should print openjdk 21...
+   java -version   # should print openjdk 25...
 
 Project Layout
 --------------
@@ -112,7 +113,7 @@ Building a fat JAR
    java -jar vector-proxy/build/libs/vector.jar
 
 Produces a single self-contained JAR (~30 MB) with all dependencies bundled.
-No Gradle or JDK installation required on the target machine beyond a JRE 21+.
+No Gradle or JDK installation required on the target machine beyond a JRE 25+.
 
 Running the Proxy
 -----------------

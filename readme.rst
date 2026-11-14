@@ -126,25 +126,26 @@ Prerequisites
 +------------+---------+----------------------------------------------------------+
 | Tool       | Version | Notes                                                    |
 +============+=========+==========================================================+
-| Java       | **21**  | Microsoft OpenJDK 21 is bundled in the devcontainer.     |
-|            |         | Java 25 breaks the Kotlin DSL compiler; pin to 21.       |
+| Java       | **25**  | Vector builds and runs on Java 25 (Velocity API 4.x      |
+|            |         | needs it). Gradle itself can run on JDK 21; if no JDK 25 |
+|            |         | is installed, Gradle downloads one for the toolchain.    |
 +------------+---------+----------------------------------------------------------+
-| Gradle     | 8.11+   | Wrapper is bundled; ``./gradlew`` downloads it for you.  |
+| Gradle     | 9.6+    | Wrapper is bundled; ``./gradlew`` downloads it for you.  |
 +------------+---------+----------------------------------------------------------+
 | Git        | any     |                                                          |
 +------------+---------+----------------------------------------------------------+
 
 **Codespaces / devcontainer**: ``source ./setup.sh`` sets ``JAVA_HOME`` to
-``/home/codespace/java/21.0.10-ms``. The Gradle daemon picks it up
-automatically via ``gradle.properties``.
+``/home/codespace/java/21.0.10-ms`` to run Gradle. The build compiles with a
+Java 25 toolchain, which Gradle downloads on first use if none is installed.
 
 **Local**: export ``JAVA_HOME`` before running Gradle:
 
 .. code-block:: bash
 
-   export JAVA_HOME=/path/to/jdk-21
+   export JAVA_HOME=/path/to/jdk-25
    export PATH=$JAVA_HOME/bin:$PATH
-   java -version   # should print openjdk 21.x.x
+   java -version   # should print openjdk 25.x.x
 
 ----
 
@@ -172,7 +173,7 @@ Build a fat JAR (production)
    java -jar vector-proxy/build/libs/vector.jar
 
 A single self-contained JAR (~30 MB) with all dependencies bundled. The target
-machine needs a JRE 21+ and nothing else.
+machine needs a JRE 25+ and nothing else.
 
 Run the proxy (development)
 ~~~~~~~~~~~~~~~~~~~~~~~~~~~
