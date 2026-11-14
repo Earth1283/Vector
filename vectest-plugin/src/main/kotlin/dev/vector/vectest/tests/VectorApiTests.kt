@@ -2,7 +2,8 @@ package dev.vector.vectest.tests
 
 import dev.vector.api.BackendServer
 import dev.vector.api.ProxyServer
-import dev.vector.api.event.ProxyInitializeEvent
+import dev.vector.api.event.EventPriority
+import dev.vector.api.event.VectorEvent
 import dev.vector.vectest.MockVectorPlayer
 import dev.vector.vectest.VecTestSuite
 import kotlinx.coroutines.runBlocking
@@ -53,7 +54,16 @@ class VectorApiTests(
             server.unregisterCommands("vectest")
         }
         s.check("ProxyServer.eventBus.fire no throw") {
-            runBlocking { server.eventBus.fire(ProxyInitializeEvent()) }
+            // Fire a VecTest-only event. Firing ProxyInitializeEvent here re-entered VecTest's own
+            // onEnable handler, so the suite recursed until it hit a StackOverflowError.
+            var delivered = false
+            server.eventBus.register(VecTestProbeEvent::class, PROBE_PLUGIN_ID, EventPriority.NORMAL) { delivered = true }
+            try {
+                runBlocking { server.eventBus.fire(VecTestProbeEvent()) }
+            } finally {
+                server.eventBus.unregisterAll(PROBE_PLUGIN_ID)
+            }
+            s.assert(delivered)
         }
 
         val mock = MockVectorPlayer()
@@ -70,3 +80,7 @@ class VectorApiTests(
         }
     }
 }
+
+private class VecTestProbeEvent : VectorEvent()
+
+private const val PROBE_PLUGIN_ID = "vectest-eventbus-probe"
