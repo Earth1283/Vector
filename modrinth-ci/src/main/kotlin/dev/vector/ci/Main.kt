@@ -2,204 +2,153 @@ package dev.vector.ci
 
 import java.nio.file.Files
 import java.nio.file.Path
-import java.nio.file.Paths
+import java.nio.file.StandardOpenOption.APPEND
+import java.nio.file.StandardOpenOption.CREATE
 import java.time.LocalDate
 import kotlin.system.exitProcess
 
+private data class PreparedPlugin(
+    val project: PluginInfo,
+    val file: VersionFile,
+    val jar: Path,
+    val metadata: VelocityPluginMetadata,
+) {
+    val label get() = "${project.title} (${project.slug}) — ${file.filename}"
+}
+
 fun main(args: Array<String>) {
-    var limit       = 20
-    var proxyJar: Path? = null
+    var limit = 20
+    var proxyJar = Path.of("vector-proxy/build/libs/vector.jar")
     var timeoutSecs = 45
-    var i = 0
-    while (i < args.size) {
-        when (args[i]) {
-            "--limit"     -> limit       = args[++i].toInt()
-            "--proxy-jar" -> proxyJar    = Paths.get(args[++i])
-            "--timeout"   -> timeoutSecs = args[++i].toInt()
+    for ((option, value) in args.toList().chunked(2)) {
+        when (option) {
+            "--limit" -> limit = value.toInt()
+            "--proxy-jar" -> proxyJar = Path.of(value)
+            "--timeout" -> timeoutSecs = value.toInt()
+            else -> error("Unknown option: $option")
         }
-        i++
+    }
+    require(limit > 0) { "Plugin limit must be positive" }
+    require(timeoutSecs > 0) { "Harness timeout must be positive" }
+    check(Files.isRegularFile(proxyJar)) {
+        "Proxy JAR not found at $proxyJar. Build it with ./gradlew :vector-proxy:shadowJar"
     }
 
-    // - Resolve proxy JAR
-    val jar = proxyJar ?: findProxyJar()
-    if (jar == null || !jar.toFile().exists()) {
-        System.err.println("[VecCI] ERROR: proxy JAR not found.")
-        System.err.println("[VecCI] Build with: ./gradlew :vector-proxy:shadowJar")
-        System.err.println("[VecCI] Or pass:    --proxy-jar <path>")
-        exitProcess(1)
-    }
-    println("[VecCI] Proxy JAR : $jar")
-    println("[VecCI] Limit     : $limit")
-    println("[VecCI] Timeout   : ${timeoutSecs}s")
-    println()
-
-    // - Step 1: Query Modrinth for top Velocity plugins
-    println("[VecCI] Querying Modrinth for top $limit Velocity plugins...")
-    val plugins = try {
-        searchVelocityPlugins(limit)
-    } catch (e: Exception) {
-        System.err.println("[VecCI] ERROR: Modrinth query failed: ${e.message}")
-        exitProcess(1)
-    }
-    println("[VecCI] ${plugins.size} plugin(s) found:")
-    plugins.forEachIndexed { n, p ->
-        println("  %2d. %-40s %6d followers".format(n + 1, "${p.title} (${p.slug})", p.follows))
-    }
-    println()
-
-    // - Step 2: Download JARs
-    val downloadDir = Paths.get("build/ci-plugins").also { Files.createDirectories(it) }
-    val downloaded  = mutableListOf<PluginInfo>()
-    val noRelease   = mutableListOf<PluginInfo>()
+    println("[VecCI] Querying Modrinth for the top $limit Velocity plugins")
+    val plugins = searchVelocityPlugins(limit)
+    val cacheDir = Files.createDirectories(Path.of("build/ci-plugins"))
+    val prepared = mutableListOf<PreparedPlugin>()
+    val skipped = mutableListOf<String>()
+    val failures = mutableListOf<String>()
 
     for (plugin in plugins) {
-        val cached = downloadDir.resolve("${plugin.slug}.jar")
-        if (cached.toFile().exists()) {
-            print("[VecCI] ✓ ${plugin.slug} (cached)")
-            println()
-            downloaded += plugin
-            continue
-        }
-        print("[VecCI] ↓ ${plugin.slug}...")
         try {
-            val vf = resolveVelocityJar(plugin.id)
-            if (vf == null) {
-                println(" no Velocity release — skip")
-                noRelease += plugin
+            val versionFiles = latestVelocityVersionFiles(plugin.id)
+            val pluginJar = versionFiles.firstNotNullOfOrNull { file ->
+                val jar = fetchJar(file, cacheDir)
+                readVelocityMetadata(jar)?.let { PreparedPlugin(plugin, file, jar, it) }
+            }
+            if (pluginJar == null) {
+                val reason = if (versionFiles.isEmpty()) "no Velocity release"
+                else "no velocity-plugin.json in ${versionFiles.joinToString { it.filename }}"
+                skipped += "${plugin.title} (${plugin.slug}) — $reason"
+                println("[VecCI] Skipped ${plugin.slug}: $reason")
                 continue
             }
-            print(" ${vf.filename}...")
-            downloadJar(vf.url, downloadDir, "${plugin.slug}.jar")
-            println(" done")
-            downloaded += plugin
+
+            prepared += pluginJar
+            println("[VecCI] Selected ${plugin.slug}: ${pluginJar.file.filename}")
         } catch (e: Exception) {
-            println(" FAILED: ${e.message}")
-            noRelease += plugin
+            failures += "${plugin.title} (${plugin.slug}) — ${e.message}"
+            println("[VecCI] Failed to prepare ${plugin.slug}: ${e.message}")
         }
     }
 
-    println()
-    println("[VecCI] ${downloaded.size} plugin(s) to test, ${noRelease.size} had no Velocity release")
-
-    if (downloaded.isEmpty()) {
-        println("[VecCI] Nothing to test.")
-        return
+    val blocked = findUnsupportedPlugins(prepared)
+    val tested = prepared.filter { it.metadata.id !in blocked }
+    for (plugin in prepared) {
+        val reason = blocked[plugin.metadata.id] ?: continue
+        skipped += "${plugin.label} — $reason"
+        println("[VecCI] Skipped ${plugin.project.slug}: $reason")
+    }
+    val jars = tested.associate { it.project.slug to it.jar }
+    val result = if (jars.isNotEmpty()) {
+        println("[VecCI] Starting Vector with ${jars.size} plugin(s) and a ${timeoutSecs}s startup timeout")
+        runHarness(proxyJar, jars, timeoutSecs)
+    } else {
+        failures += "No Velocity plugin JARs were available to test"
+        null
     }
 
-    // Clean up cached jars that are not part of the current run
-    val activeSlugs = downloaded.map { it.slug }.toSet()
-    downloadDir.toFile().listFiles { f -> f.name.endsWith(".jar") }?.forEach { file ->
-        val slug = file.nameWithoutExtension
-        if (slug !in activeSlugs) {
-            println("[VecCI] Cleaned up unused cached jar: ${file.name}")
-            file.delete()
+    if (result != null) {
+        if (result.timedOut) failures += "Proxy startup exceeded ${timeoutSecs}s"
+        if (!result.started && !result.timedOut) failures += "Proxy exited before reaching its ready state"
+        if (result.crashed) failures += "Proxy exited with an error or did not stop within 15s"
+        if (result.pluginsLoaded != jars.size) failures += "Proxy loaded ${result.pluginsLoaded} of ${jars.size} supplied plugins"
+        if (result.errors.isNotEmpty()) failures += "Proxy logged errors"
+    }
+
+    val report = buildReport(tested.map { it.label }, skipped, failures, result)
+    println(report)
+    System.getenv("GITHUB_STEP_SUMMARY")?.let { Files.writeString(Path.of(it), report, CREATE, APPEND) }
+
+    if (failures.isNotEmpty()) {
+        System.getenv("VECTOR_CI_REPORT")?.let { Files.writeString(Path.of(it), report) }
+        if (!System.getenv("GITHUB_TOKEN").isNullOrBlank()) {
+            createGitHubIssue("[VecCI] Plugin compat failure — " + LocalDate.now(), report)
         }
+        exitProcess(1)
     }
-
-    // - Step 3: Run harness
-    println("[VecCI] Starting Vector harness (timeout=${timeoutSecs}s)...")
-    val result = runHarness(jar, downloadDir, timeoutSecs)
-
-    // - Step 4: Report results
-    println()
-    println("[VecCI] ══════════════════ RESULTS ══════════════════")
-    println("[VecCI] Plugins supplied : ${downloaded.size}")
-    println("[VecCI] Plugins loaded   : ${result.pluginsLoaded}")
-    println("[VecCI] Errors           : ${result.errors.size}")
-    println("[VecCI] Warnings         : ${result.warnings.size}")
-    println("[VecCI] Proxy crashed    : ${result.crashed}")
-    println("[VecCI] Timed out        : ${result.timedOut}")
-    println("[VecCI] ════════════════════════════════════════════")
-
-    if (result.warnings.isNotEmpty()) {
-        println("[VecCI] Warnings:")
-        result.warnings.forEach { println("  $it") }
-    }
-    if (result.errors.isNotEmpty()) {
-        println("[VecCI] Errors:")
-        result.errors.forEach { println("  $it") }
-    }
-
-    val failed = result.errors.isNotEmpty() || result.crashed
-    if (!failed) {
-        println("[VecCI] All clean ✓")
-        return
-    }
-
-    // - Step 5: File GitHub issue
-    val today = LocalDate.now()
-    val title = "[VecCI] Plugin compat failure — $today"
-    val body  = buildIssueBody(today, downloaded, noRelease, result, timeoutSecs)
-
-    println()
-    println("[VecCI] Filing GitHub issue: $title")
-    createGitHubIssue(title, body)
-
-    exitProcess(1)
 }
 
-private fun buildIssueBody(
-    today: LocalDate,
-    tested: List<PluginInfo>,
-    skipped: List<PluginInfo>,
-    result: HarnessResult,
-    timeoutSecs: Int,
+private fun findUnsupportedPlugins(plugins: List<PreparedPlugin>): Map<String, String> {
+    val blocked = mutableMapOf<String, String>()
+    for (plugin in plugins) {
+        val reason = unsupportedArtifacts[plugin.file.sha512] ?: continue
+        blocked[plugin.metadata.id] = reason
+    }
+    do {
+        val previouslyBlocked = blocked.size
+        for (plugin in plugins) {
+            if (plugin.metadata.id in blocked) continue
+            val dependency = plugin.metadata.requiredPlugins.firstOrNull { it in blocked } ?: continue
+            blocked[plugin.metadata.id] = "requires unsupported plugin $dependency"
+        }
+    } while (blocked.size > previouslyBlocked)
+    return blocked
+}
+
+private fun buildReport(
+    tested: List<String>,
+    skipped: List<String>,
+    failures: List<String>,
+    result: HarnessResult?,
 ): String = buildString {
-    appendLine("## Vector Modrinth CI — $today")
+    appendLine("## Vector Modrinth CI")
     appendLine()
-    appendLine("**${tested.size}** top Velocity plugin(s) tested against Vector proxy.")
-    appendLine()
-
-    if (result.crashed)  appendLine("⚠️ **Proxy crashed** — process exited with non-zero code")
-    if (result.timedOut) appendLine("⚠️ **Harness timed out** — proxy did not reach ready state within ${timeoutSecs}s")
-
-    appendLine()
-    appendLine("| | |")
-    appendLine("|---|---|")
-    appendLine("| Plugins loaded | ${result.pluginsLoaded} / ${tested.size} |")
-    appendLine("| Errors | ${result.errors.size} |")
-    appendLine("| Warnings | ${result.warnings.size} |")
-    appendLine()
-
-    if (result.errors.isNotEmpty()) {
-        appendLine("### Error output")
-        appendLine("```")
-        result.errors.take(60).forEach { appendLine(it) }
-        if (result.errors.size > 60) appendLine("... (${result.errors.size - 60} more lines truncated)")
-        appendLine("```")
-        appendLine()
-    }
-
-    if (result.warnings.isNotEmpty()) {
-        appendLine("### Warning output")
-        appendLine("```")
-        result.warnings.take(20).forEach { appendLine(it) }
-        if (result.warnings.size > 20) appendLine("... (${result.warnings.size - 20} more)")
-        appendLine("```")
-        appendLine()
-    }
-
-    appendLine("### Plugins tested")
-    tested.forEach { p ->
-        appendLine("- [${p.title}](https://modrinth.com/plugin/${p.slug})  (${p.follows} followers)")
-    }
-
-    if (skipped.isNotEmpty()) {
-        appendLine()
-        appendLine("### Skipped (no Velocity release on Modrinth)")
-        skipped.forEach { p -> appendLine("- ${p.title} (${p.slug})") }
-    }
-
-    appendLine()
-    appendLine("*Auto-filed by modrinth-ci harness*")
+    appendLine("Loaded ${result?.pluginsLoaded ?: 0} of ${tested.size} supplied plugin(s). ${skipped.size} skipped.")
+    appendList("Failures", failures)
+    appendList("Plugins supplied", tested)
+    appendList("Plugins skipped", skipped)
+    appendLog("Proxy errors", result?.errors.orEmpty(), 60)
+    appendLog("Proxy warnings", result?.warnings.orEmpty(), 20)
 }
 
-private fun findProxyJar(): Path? {
-    for (base in listOf("vector-proxy/build/libs", "../vector-proxy/build/libs")) {
-        val dir = Paths.get(base).toFile()
-        if (!dir.exists()) continue
-        return dir.listFiles { f -> f.name.endsWith(".jar") && !f.name.contains("sources") }
-            ?.maxByOrNull { it.lastModified() }?.toPath()
-    }
-    return null
+private fun StringBuilder.appendList(title: String, entries: List<String>) {
+    if (entries.isEmpty()) return
+    appendLine()
+    appendLine("### $title")
+    appendLine()
+    entries.forEach { appendLine("- $it") }
+}
+
+private fun StringBuilder.appendLog(title: String, lines: List<String>, limit: Int) {
+    if (lines.isEmpty()) return
+    appendLine()
+    appendLine("### $title")
+    appendLine()
+    appendLine("```")
+    lines.take(limit).forEach { appendLine(it.replace("```", "<backticks>")) }
+    if (lines.size > limit) appendLine("... ${lines.size - limit} more lines")
+    appendLine("```")
 }

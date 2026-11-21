@@ -1,6 +1,8 @@
 package dev.vector.proxy.plugin
 
 import com.akuleshov7.ktoml.Toml
+import com.velocitypowered.api.event.proxy.ListenerBoundEvent
+import com.velocitypowered.api.network.ListenerType
 import dev.vector.api.VectorJavaPlugin
 import dev.vector.api.event.ProxyShutdownEvent
 import dev.vector.api.kotlin.VectorPlugin
@@ -23,6 +25,7 @@ import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.coroutineScope
 import kotlinx.serialization.decodeFromString
 import org.slf4j.LoggerFactory
+import java.net.InetSocketAddress
 import java.nio.file.Path
 import java.util.jar.JarFile
 import kotlin.coroutines.coroutineContext
@@ -38,7 +41,7 @@ class PluginManager(private val server: VectorServer) {
 
     private var velocityProxyShim: VelocityProxyServerShim? = null
 
-    suspend fun loadPlugins(pluginsDir: Path) {
+    suspend fun loadPlugins(pluginsDir: Path, boundAddress: InetSocketAddress) {
         if (!pluginsDir.exists()) return
 
         val jars = pluginsDir.listDirectoryEntries().filter { it.extension == "jar" }
@@ -68,7 +71,7 @@ class PluginManager(private val server: VectorServer) {
             val cmdMgr = VelocityCommandManagerShim(server)
             val sched = VelocitySchedulerShim()
             val pluginMgr = VelocityPluginManagerShim(server) { _plugins.toList() }
-            velocityProxyShim = VelocityProxyServerShim(server, eventMgr, cmdMgr, sched, pluginMgr)
+            velocityProxyShim = VelocityProxyServerShim(server, eventMgr, cmdMgr, sched, pluginMgr, boundAddress)
         }
 
         val parentLoader = javaClass.classLoader
@@ -96,6 +99,11 @@ class PluginManager(private val server: VectorServer) {
                 }
             }
         }
+    }
+
+    fun fireListenerBound() {
+        val velocity = velocityProxyShim ?: return
+        velocity.eventManagerShim.fireAndForget(ListenerBoundEvent(velocity.getBoundAddress(), ListenerType.MINECRAFT))
     }
 
     /** Opens the JAR exactly once, detects the manifest type, and returns a [PluginNode] or null. */

@@ -84,11 +84,8 @@ class VelocityEventManagerShim(private val vectorServer: ProxyServer) : EventMan
                 // Honor explicit priority; fall back to PostOrder when unset (sentinel = Short.MIN_VALUE).
                 val effectivePriority = if (ann.priority != PRIORITY_SENTINEL) ann.priority
                                         else postOrderPriority(ann.order)
-                val list = subscribers.getOrPut(eventType) { CopyOnWriteArrayList() }
-                list.add(SubscriberEntry(plugin, listener, method, effectivePriority))
-                // Re-sort ascending (lower priority fires first) so fire() never needs to sort.
-                val sorted = list.sortedBy { it.effectivePriority }
-                subscribers[eventType] = CopyOnWriteArrayList(sorted)
+                subscribers.computeIfAbsent(eventType) { CopyOnWriteArrayList() }
+                    .add(SubscriberEntry(plugin, listener, method, effectivePriority))
                 logger.debug("Registered @Subscribe handler {}.{} for {} (priority={})",
                     listener.javaClass.simpleName, method.name, eventType.simpleName, effectivePriority)
             }
@@ -99,13 +96,7 @@ class VelocityEventManagerShim(private val vectorServer: ProxyServer) : EventMan
     }
 
     override fun <E : Any> register(plugin: Any, clazz: Class<E>, priority: Short, handler: EventHandler<E>) {
-        @Suppress("UNCHECKED_CAST")
-        val list = (functional.getOrPut(clazz) { CopyOnWriteArrayList() } as CopyOnWriteArrayList<FunctionalEntry<E>>)
-        list.add(FunctionalEntry(plugin, handler, priority))
-        // Re-sort ascending (lower priority fires first) so fire() never needs to sort.
-        val sorted = list.sortedBy { it.priority }
-        @Suppress("UNCHECKED_CAST")
-        functional[clazz] = CopyOnWriteArrayList(sorted) as CopyOnWriteArrayList<FunctionalEntry<*>>
+        functional.computeIfAbsent(clazz) { CopyOnWriteArrayList() }.add(FunctionalEntry(plugin, handler, priority))
     }
 
     override fun <E : Any> fire(event: E): CompletableFuture<E> {
@@ -113,8 +104,7 @@ class VelocityEventManagerShim(private val vectorServer: ProxyServer) : EventMan
 
         val subs = subscribers[eventClass]
         if (subs != null) {
-            // Already sorted by order at registration time.
-            subs.forEach { entry ->
+            subs.sortedBy { it.effectivePriority }.forEach { entry ->
                 try {
                     entry.method.isAccessible = true
                     entry.method.invoke(entry.listener, event)
@@ -128,8 +118,7 @@ class VelocityEventManagerShim(private val vectorServer: ProxyServer) : EventMan
 
         @Suppress("UNCHECKED_CAST")
         val fns = functional[eventClass] as? CopyOnWriteArrayList<FunctionalEntry<E>>
-        // Already sorted ascending by priority at registration time.
-        fns?.forEach { fn ->
+        fns?.sortedBy { it.priority }?.forEach { fn ->
             try {
                 fn.handler.execute(event)
             } catch (e: Exception) {

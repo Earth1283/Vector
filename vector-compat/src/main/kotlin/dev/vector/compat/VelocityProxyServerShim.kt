@@ -24,6 +24,7 @@ class VelocityProxyServerShim(
     val commandManagerShim: VelocityCommandManagerShim,
     val schedulerShim: VelocitySchedulerShim,
     val pluginManagerShim: VelocityPluginManagerShim,
+    private val boundAddress: InetSocketAddress = InetSocketAddress("0.0.0.0", 25565),
 ) : ProxyServer {
 
     private val console = VelocityConsoleCommandSource()
@@ -106,7 +107,7 @@ class VelocityProxyServerShim(
 
     override fun closeListeners() {}
 
-    override fun getBoundAddress(): InetSocketAddress = InetSocketAddress("0.0.0.0", 25565)
+    override fun getBoundAddress(): InetSocketAddress = boundAddress
 
     override fun getConfiguration(): ProxyConfig = config
 

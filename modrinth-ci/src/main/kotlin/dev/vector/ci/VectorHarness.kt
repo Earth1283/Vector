@@ -1,10 +1,13 @@
 package dev.vector.ci
 
-import java.io.File
+import java.net.DatagramSocket
+import java.net.InetAddress
+import java.net.ServerSocket
 import java.nio.file.Files
 import java.nio.file.Path
-import java.nio.file.Paths
-import java.nio.file.StandardCopyOption
+import java.util.UUID
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.FutureTask
 import java.util.concurrent.TimeUnit
 import kotlin.io.path.writeText
 
@@ -12,154 +15,151 @@ data class HarnessResult(
     val errors: List<String>,
     val warnings: List<String>,
     val pluginsLoaded: Int,
+    val started: Boolean,
     val crashed: Boolean,
     val timedOut: Boolean,
 )
 
-fun runHarness(proxyJar: Path, pluginsDir: Path, timeoutSecs: Int = 30): HarnessResult {
+private data class ProxyOutput(
+    val errors: List<String>,
+    val warnings: List<String>,
+    val pluginsLoaded: Int,
+)
+
+fun runHarness(proxyJar: Path, plugins: Map<String, Path>, timeoutSecs: Int): HarnessResult {
     val workDir = Files.createTempDirectory("vector-ci-")
-    val port = freePort()
+    try {
+        val loopback = InetAddress.getByName("127.0.0.1")
+        val port = ServerSocket(0, 1, loopback).use { it.localPort }
+        workDir.resolve("vector.toml").writeText(
+            """
+            bind = "127.0.0.1:$port"
 
-    // Minimal config: bind on a free port, no routing (limbo holds all players)
-    workDir.resolve("vector.toml").writeText(
-        """
-        bind = "0.0.0.0:$port"
+            [routing]
+            try = []
 
-        [routing]
-        try = []
+            [limbo]
+            unclaimed-action = "hold"
+            max-hold-duration = 0
+            """.trimIndent()
+        )
+        val pluginsDir = Files.createDirectory(workDir.resolve("plugins"))
+        for ((slug, jar) in plugins) {
+            Files.copy(jar, pluginsDir.resolve("$slug.jar"))
+        }
+        // Smoke-test runs do not submit metrics. Some plugin copies leave this executor running.
+        Files.createDirectory(pluginsDir.resolve("bStats")).resolve("config.txt")
+            .writeText("enabled=false\nserver-uuid=${UUID.randomUUID()}\n")
+        configureVoicePorts(pluginsDir, plugins.keys, loopback)
 
-        [limbo]
-        unclaimed-action = "hold"
-        max-hold-duration = 0
-        """.trimIndent()
-    )
+        val java = Path.of(System.getProperty("java.home"), "bin", "java")
+        val process = ProcessBuilder(java.toString(), "-jar", proxyJar.toAbsolutePath().toString())
+            .directory(workDir.toFile())
+            .redirectErrorStream(true)
+            .apply {
+                environment().keys.removeIf {
+                    it == "VECTOR_CI_REPORT" || it.startsWith("GITHUB_") || it.startsWith("GH_") ||
+                        it.startsWith("ACTIONS_")
+                }
+                if ("geyser" in plugins) {
+                    // Geyser's direct transport depends on Velocity's internal channel setup.
+                    environment()["GEYSER_ADVANCED_JAVA_USE_DIRECT_CONNECTION"] = "false"
+                    environment()["GEYSER_BEDROCK_ADDRESS"] = loopback.hostAddress
+                    environment()["GEYSER_BEDROCK_PORT"] = ServerSocket(0, 1, loopback).use { it.localPort.toString() }
+                    environment()["GEYSER_BEDROCK_SIGNALING_STUN_DISCOVERY"] = "false"
+                }
+            }
+            .start()
 
-    val ciPluginsDir = workDir.resolve("plugins")
-    Files.createDirectories(ciPluginsDir)
-    pluginsDir.toFile().listFiles { f -> f.name.endsWith(".jar") }?.forEach { jar ->
-        Files.copy(jar.toPath(), ciPluginsDir.resolve(jar.name), StandardCopyOption.REPLACE_EXISTING)
+        try {
+            val ready = CountDownLatch(1)
+            val output = FutureTask { readProxyOutput(process, ready) }
+            Thread.ofVirtual().name("vector-ci-output").start(output)
+
+            val deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(timeoutSecs.toLong())
+            while (process.isAlive && ready.count != 0L) {
+                val remaining = deadline - System.nanoTime()
+                if (remaining <= 0) break
+                ready.await(minOf(remaining, TimeUnit.MILLISECONDS.toNanos(100)), TimeUnit.NANOSECONDS)
+            }
+
+            val started = ready.count == 0L
+            val timedOut = !started && process.isAlive
+            val crashed = when {
+                timedOut -> {
+                    // The startup event may still be running. A graceful stop here can race it.
+                    process.destroyForcibly()
+                    check(process.waitFor(5, TimeUnit.SECONDS)) { "Timed-out proxy did not terminate" }
+                    false
+                }
+                started -> {
+                    runCatching {
+                        process.outputWriter().use { it.write("stop\n") }
+                    }
+                    !process.waitFor(15, TimeUnit.SECONDS) || process.exitValue() != 0
+                }
+                else -> process.exitValue() != 0
+            }
+
+            if (process.isAlive) {
+                process.destroyForcibly()
+                check(process.waitFor(5, TimeUnit.SECONDS)) { "Proxy did not terminate after stop" }
+            }
+            val log = output.get(5, TimeUnit.SECONDS)
+            return HarnessResult(log.errors, log.warnings, log.pluginsLoaded, started, crashed, timedOut)
+        } finally {
+            if (process.isAlive) process.destroyForcibly()
+        }
+    } finally {
+        workDir.toFile().deleteRecursively()
     }
+}
 
-    val errors   = mutableListOf<String>()
+private fun configureVoicePorts(pluginsDir: Path, slugs: Set<String>, loopback: InetAddress) {
+    // Both plugins default to the proxy's port for UDP. Reserve distinct ports for the smoke test.
+    DatagramSocket(0, loopback).use { simpleVoice ->
+        DatagramSocket(0, loopback).use { plasmoVoice ->
+            if ("simple-voice-chat" in slugs) {
+                Files.createDirectory(pluginsDir.resolve("voicechat"))
+                    .resolve("voicechat-proxy.properties")
+                    .writeText("port=${simpleVoice.localPort}\nbind_address=127.0.0.1\n")
+            }
+            if ("plasmo-voice" in slugs) {
+                Files.createDirectory(pluginsDir.resolve("plasmovoice"))
+                    .resolve("config.toml")
+                    .writeText("[host]\nip = \"127.0.0.1\"\nport = ${plasmoVoice.localPort}\n")
+            }
+        }
+    }
+}
+
+private fun readProxyOutput(process: Process, ready: CountDownLatch): ProxyOutput {
+    val errors = mutableListOf<String>()
     val warnings = mutableListOf<String>()
-    var pluginsLoaded = 0
-    var ready   = false
-    var crashed = false
-
-    val javaExec = findBestJavaExecutable()
-    val process = ProcessBuilder(javaExec, "-jar", proxyJar.toAbsolutePath().toString())
-        .directory(workDir.toFile())
-        .redirectErrorStream(true)
-        .start()
-
-    val stdin = process.outputStream.bufferedWriter()
-
-    val readThread = Thread {
-        process.inputStream.bufferedReader().useLines { seq ->
-            for (line in seq) {
-                println("[Proxy] $line")
-                when {
-                    line.contains("Vector is ready") -> ready = true
-                    LOADED_RE.containsMatchIn(line)  -> {
-                        pluginsLoaded = LOADED_RE.find(line)
-                            ?.groupValues?.get(1)?.toIntOrNull() ?: pluginsLoaded
-                    }
-                    isErrorLine(line) -> errors  += stripAnsi(line)
-                    isWarnLine(line)  -> warnings += stripAnsi(line)
-                }
+    var loaded = 0
+    process.inputReader().useLines { lines ->
+        for (raw in lines) {
+            val line = ansi.replace(raw, "").trim()
+            println("[Proxy] $line")
+            val entry = logLine.find(line)
+            val level = entry?.groupValues?.get(1)
+            val logger = entry?.groupValues?.get(2)
+            val message = entry?.groupValues?.get(3)
+            if (logger == "VectorServer" && level == "INFO" && message != null) {
+                if (message.startsWith("Vector is ready (")) ready.countDown()
+                loaded = loadedLine.matchEntire(message)?.groupValues?.get(1)?.toInt() ?: loaded
             }
-        }
-    }.also { it.isDaemon = true; it.start() }
-
-    val deadline = System.currentTimeMillis() + timeoutSecs * 1000L
-    while (!ready && System.currentTimeMillis() < deadline && process.isAlive) {
-        Thread.sleep(200)
-    }
-
-    runCatching { stdin.write("stop\n"); stdin.flush() }
-
-    val exited = process.waitFor(15, TimeUnit.SECONDS)
-    if (!exited) {
-        crashed = true
-        process.destroyForcibly()
-    } else if (process.exitValue() != 0) {
-        crashed = true
-    }
-
-    readThread.join(2_000)
-    workDir.toFile().deleteRecursively()
-
-    return HarnessResult(
-        errors        = errors.distinct(),
-        warnings      = warnings.distinct(),
-        pluginsLoaded = pluginsLoaded,
-        crashed       = crashed,
-        timedOut      = !ready,
-    )
-}
-
-private fun isErrorLine(line: String): Boolean =
-    line.contains(" ERROR ") ||
-    line.contains("Exception") ||
-    line.trimStart().startsWith("at ") ||
-    line.trimStart().startsWith("Caused by:")
-
-private fun isWarnLine(line: String): Boolean =
-    line.contains(" WARN ") &&
-    (line.contains("plugin", ignoreCase = true) || line.contains("load", ignoreCase = true) ||
-     line.contains("enable", ignoreCase = true) || line.contains("fail", ignoreCase = true))
-
-private val LOADED_RE = Regex("""Loaded (\d+) plugin""")
-// \x1B matches the ESC prefix of ANSI CSI sequences: ESC [ ... X
-private val ANSI_RE   = Regex("""\x1B\[[0-9;]*[A-Za-z]""")
-private fun stripAnsi(s: String) = ANSI_RE.replace(s, "").trim()
-
-private fun freePort(): Int = java.net.ServerSocket(0).use { it.localPort }
-
-private fun findBestJavaExecutable(): String {
-    val searchPaths = listOf(
-        "/home/codespace/java",
-        "/usr/local/sdkman/candidates/java",
-        "/usr/lib/jvm"
-    )
-
-    var bestJava = "java"
-    var bestVersionNum = 0.0
-
-    // First check the current JVM running the harness
-    val currentJavaHome = System.getProperty("java.home")
-    if (!currentJavaHome.isNullOrBlank()) {
-        val currentJava = Paths.get(currentJavaHome, "bin", "java").toString()
-        if (File(currentJava).exists()) {
-            bestJava = currentJava
-            bestVersionNum = System.getProperty("java.specification.version")?.toDoubleOrNull() ?: 0.0
-        }
-    }
-
-    // Scan installed versions to find the highest Java version
-    for (path in searchPaths) {
-        val dir = File(path)
-        if (!dir.exists() || !dir.isDirectory) continue
-
-        val children = dir.listFiles() ?: continue
-        for (child in children) {
-            if (!child.isDirectory) continue
-            if (child.name == "current" || child.name == "default") continue
-
-            val majorPart = child.name.split('.').firstOrNull()?.toDoubleOrNull()
-            if (majorPart != null) {
-                val javaExecFile = child.resolve("bin").resolve("java")
-                if (javaExecFile.exists() && javaExecFile.isFile && javaExecFile.canExecute()) {
-                    if (majorPart > bestVersionNum) {
-                        bestVersionNum = majorPart
-                        bestJava = javaExecFile.absolutePath
-                    }
-                }
+            when {
+                level == "ERROR" || level == "FATAL" || line.startsWith("SEVERE: ") ||
+                    throwableLine.containsMatchIn(line) -> errors += line
+                level == "WARN" -> warnings += line
             }
         }
     }
-
-    println("[VecCI] Selected Java executable for Vector proxy: $bestJava (Java major version: $bestVersionNum)")
-    return bestJava
+    return ProxyOutput(errors.distinct(), warnings.distinct(), loaded)
 }
 
+private val ansi = Regex("""\x1B\[[0-?]*[ -/]*[@-~]""")
+private val logLine = Regex("""^(?:>\s*)?\[\d{2}:\d{2}:\d{2}]\s+(\w+)\s+(\S+)\s+›\s*(.*)$""")
+private val loadedLine = Regex("""Loaded (\d+) plugin\(s\)""")
+private val throwableLine = Regex("""^(?:(?:Caused by:|Suppressed:|at)\s|(?:Exception in thread "[^"]+" )?[\w.$]+(?:Exception|Error)(?::|$))""")

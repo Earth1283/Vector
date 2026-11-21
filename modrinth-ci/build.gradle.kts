@@ -25,6 +25,7 @@ tasks.build {
 
 tasks.named<JavaExec>("run") {
     mustRunAfter(":vector-proxy:shadowJar")
+    workingDir(rootProject.projectDir)
 
     val argsList = mutableListOf<String>()
     if (project.hasProperty("ci.limit")) {

@@ -78,7 +78,7 @@ Compat Layer Architecture
            PS["VelocityProxyServerShim\nimplements ProxyServer"]
            EM["VelocityEventManagerShim\nimplements EventManager"]
            CM["VelocityCommandManagerShim\nimplements CommandManager"]
-           SM["VelocitySchedulerShim\nimplements Scheduler\nown ScheduledExecutorService"]
+           SM["VelocitySchedulerShim\nimplements Scheduler\nvirtual-thread executor"]
            PP["VelocityPlayerShim\nimplements Player"]
            RS["VelocityRegisteredServerShim\nimplements RegisteredServer"]
            PL["VelocityPluginLoader\nconstructor injection"]

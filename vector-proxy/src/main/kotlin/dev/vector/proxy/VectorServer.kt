@@ -702,8 +702,9 @@ class VectorServer(val config: VectorConfig, val console: ProxyConsole? = null) 
             pluginManager = PluginManager(this)
             runBlocking {
                 folderJob.join()
-                pluginManager.loadPlugins(Paths.get("plugins"))
+                pluginManager.loadPlugins(Paths.get("plugins"), bound.channel().localAddress() as InetSocketAddress)
                 eventBus.fire(ProxyInitializeEvent())
+                pluginManager.fireListenerBound()
             }
 
             val pluginCount = pluginManager.plugins.size

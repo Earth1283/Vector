@@ -3,16 +3,20 @@ package dev.vector.compat
 import com.velocitypowered.api.scheduler.ScheduledTask
 import com.velocitypowered.api.scheduler.Scheduler
 import com.velocitypowered.api.scheduler.TaskStatus
+import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.CountDownLatch
 import java.util.concurrent.Executors
-import java.util.concurrent.Future
-import java.util.concurrent.ScheduledExecutorService
+import java.util.concurrent.FutureTask
+import java.util.concurrent.RejectedExecutionException
 import java.util.concurrent.TimeUnit
-import java.util.concurrent.atomic.AtomicReference
 import java.util.function.Consumer
 
 class VelocitySchedulerShim : Scheduler {
 
-    private val executor: ScheduledExecutorService = Executors.newScheduledThreadPool(4)
+    // Plugins can submit tasks and wait for them from another scheduler task.
+    // Virtual threads let those tasks run independently, including during startup.
+    private val executor = Executors.newVirtualThreadPerTaskExecutor()
+    private val tasks = ConcurrentHashMap.newKeySet<TaskImpl>()
 
     override fun buildTask(plugin: Any, runnable: Runnable): Scheduler.TaskBuilder =
         TaskBuilderImpl(plugin) { runnable.run() }
@@ -20,16 +24,18 @@ class VelocitySchedulerShim : Scheduler {
     override fun buildTask(plugin: Any, consumer: Consumer<ScheduledTask>): Scheduler.TaskBuilder =
         TaskBuilderImpl(plugin) { task -> consumer.accept(task) }
 
-    override fun tasksByPlugin(plugin: Any): Collection<ScheduledTask> = emptyList()
+    override fun tasksByPlugin(plugin: Any): Collection<ScheduledTask> = tasks.filter { it.plugin() === plugin }
 
     fun shutdown() {
         executor.shutdown()
+        tasks.forEach { it.cancel() }
         try {
             if (!executor.awaitTermination(3, TimeUnit.SECONDS)) {
                 executor.shutdownNow()
             }
         } catch (_: InterruptedException) {
             executor.shutdownNow()
+            Thread.currentThread().interrupt()
         }
     }
 
@@ -53,35 +59,53 @@ class VelocitySchedulerShim : Scheduler {
         override fun clearRepeat(): Scheduler.TaskBuilder { repeatMs = 0; return this }
 
         override fun schedule(): ScheduledTask {
-            val task = TaskImpl(ownerPlugin)
-            val future: Future<*> = if (repeatMs > 0) {
-                executor.scheduleAtFixedRate(
-                    { if (task.status() == TaskStatus.SCHEDULED) action(task) },
-                    delayMs, repeatMs, TimeUnit.MILLISECONDS,
-                )
-            } else {
-                executor.schedule(
-                    { if (task.status() == TaskStatus.SCHEDULED) action(task) },
-                    delayMs, TimeUnit.MILLISECONDS,
-                )
+            val task = TaskImpl(ownerPlugin, action, delayMs, repeatMs)
+            tasks.add(task)
+            try {
+                executor.execute(task.future)
+            } catch (e: RejectedExecutionException) {
+                task.cancel()
+                throw e
             }
-            task.setFuture(future)
             return task
         }
     }
 
-    private class TaskImpl(private val ownerPlugin: Any) : ScheduledTask {
-        private val statusRef = AtomicReference(TaskStatus.SCHEDULED)
-        private var future: Future<*>? = null
+    private inner class TaskImpl(
+        private val ownerPlugin: Any,
+        private val action: (ScheduledTask) -> Unit,
+        delayMs: Long,
+        repeatMs: Long,
+    ) : ScheduledTask {
+        private val cancelled = CountDownLatch(1)
+        private val firstRun = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(delayMs.coerceAtLeast(0))
+        private val interval = TimeUnit.MILLISECONDS.toNanos(repeatMs)
 
-        fun setFuture(f: Future<*>) { future = f }
+        val future = object : FutureTask<Unit>({ runTask() }, Unit) {
+            override fun done() {
+                tasks.remove(this@TaskImpl)
+            }
+        }
+
+        private fun runTask() {
+            var nextRun = firstRun
+            while (!cancelled.await(nextRun - System.nanoTime(), TimeUnit.NANOSECONDS)) {
+                action(this)
+                if (interval <= 0L) return
+                nextRun += interval
+            }
+        }
 
         override fun plugin(): Any = ownerPlugin
-        override fun status(): TaskStatus = statusRef.get()
+        override fun status(): TaskStatus = when {
+            future.isCancelled -> TaskStatus.CANCELLED
+            future.isDone -> TaskStatus.FINISHED
+            else -> TaskStatus.SCHEDULED
+        }
 
         override fun cancel() {
-            statusRef.set(TaskStatus.CANCELLED)
-            future?.cancel(false)
+            future.cancel(false)
+            cancelled.countDown()
         }
     }
 }
